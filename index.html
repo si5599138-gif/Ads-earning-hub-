@@ -440,4 +440,584 @@
         const countEl = $("ad-rem");
         if (countEl) countEl.textContent = rem > 0 ? `${rem}s` : "Done";
         const barEl = $("ad-bar");
-  
+        if (barEl) barEl.style.width = `${Math.min(100, Math.round((elapsed / S.adSess.requiredSec) * 100))}%`;
+        if (elapsed >= S.adSess.requiredSec && !document.hidden) {
+          stopAdTimer();
+          S.adSess.elapsedSec = elapsed;
+          S.adSess.status = "ready";
+          S.adAlert = { kind: "ok", text: `Duration complete (${S.adSess.requiredSec}s)! Submit your task for admin review.` };
+          saveAdSess();
+          if (S.tab === "ads") renderAds();
+        }
+      }, 250);
+
+      renderAds();
+    };
+
+    const submitAdForReview = async () => {
+      if (!S.adSess || S.adSess.status !== "ready" || S.busy || !S.user || !S.profile) return;
+      const elapsed = Math.max(Number(S.adSess.elapsedSec) || 0, Math.floor((Date.now() - S.adSess.startTs) / 1000));
+      if (elapsed < S.adSess.requiredSec) {
+        S.adAlert = { kind: "bad", text: `Duration not completed (${elapsed}s / ${S.adSess.requiredSec}s).` };
+        S.adSess = null;
+        saveAdSess();
+        renderAds();
+        return;
+      }
+      S.busy = true;
+      const btn = $("sub-rev-btn");
+      if (btn) btn.disabled = true;
+      try {
+        await addDoc(collection(db, "taskReviews"), {
+          userId: S.user.uid,
+          userName: S.profile.name || "User",
+          userContact: S.profile.phone || S.profile.email || S.user.uid.slice(0, 10),
+          durationSec: S.adSess.requiredSec,
+          elapsedSec: elapsed,
+          points: S.adSess.points,
+          dateKey: dateKey(),
+          status: "pending",
+          adminNote: "",
+          createdAt: serverTimestamp()
+        });
+        S.adSess = null;
+        saveAdSess();
+        stopAdTimer();
+        S.adAlert = { kind: "ok", text: "Submitted for review! Points will be added after admin approval." };
+        toast("Submitted for admin review!", "ok");
+      } catch (e) {
+        toast(e?.message || "Submit failed.", "bad");
+      } finally {
+        S.busy = false;
+        if (S.tab === "ads") renderAds();
+      }
+    };
+
+    const cancelActiveAd = () => {
+      stopAdTimer();
+      S.adSess = null;
+      saveAdSess();
+      S.adAlert = { kind: "bad", text: "Task cancelled. Timer stopped — no reward earned." };
+      renderAds();
+    };
+
+    const claimDailyBonus = async () => {
+      if (S.busy || !S.user || !S.profile || isSuspended(S.profile)) return;
+      if (S.cfg.dailyBonusEnabled === false) { toast("Daily bonus is currently paused.", "bad"); return; }
+      const today = dateKey();
+      if (S.profile.lastDailyBonusDate === today) {
+        toast("You already claimed today's bonus!", "bad");
+        return;
+      }
+      S.busy = true;
+      const btn = $("claim-bonus-btn");
+      if (btn) btn.disabled = true;
+      try {
+        const gSnap = await getDoc(doc(db, "appSettings", "global"));
+        const gCfg = { ...DEF_CFG, ...(gSnap.exists() ? gSnap.data() : {}) };
+        if (gCfg.dailyBonusEnabled === false) throw new Error("Daily bonus is currently paused.");
+        const bonusPts = Math.max(1, Math.floor(Number(gCfg.dailyBonusPts) || 25));
+        const bonusNote = String(gCfg.dailyBonusNote || "Daily Bonus").trim() || "Daily Bonus";
+
+        const uRef = doc(db, "users", S.user.uid);
+        const txRef = doc(collection(db, "transactions"));
+        await runTransaction(db, async tx => {
+          const uSnap = await tx.get(uRef);
+          if (!uSnap.exists()) throw new Error("Profile not found.");
+          const d = uSnap.data();
+          if (isSuspended(d)) throw new Error("Account is suspended.");
+          if (d.lastDailyBonusDate === today) throw new Error("Already claimed today!");
+          tx.update(uRef, {
+            points: (Number(d.points) || 0) + bonusPts,
+            totalEarned: (Number(d.totalEarned) || 0) + bonusPts,
+            lastDailyBonusDate: today,
+            updatedAt: serverTimestamp()
+          });
+          tx.set(txRef, {
+            userId: S.user.uid,
+            type: "daily_bonus",
+            title: bonusNote,
+            points: bonusPts,
+            createdAt: serverTimestamp()
+          });
+        });
+        toast(`+${fmt(bonusPts)} pts Daily Bonus claimed!`, "ok");
+      } catch (e) {
+        toast(e?.message || "Could not claim bonus.", "bad");
+      } finally {
+        S.busy = false;
+        if (S.tab === "home") renderHome();
+      }
+    };
+
+    const renderNav = () => {
+      $("bnav").innerHTML = NAV.map(n => `
+        <button type="button" class="${S.tab === n.id ? "active" : ""}" data-tab="${n.id}">
+          <span class="ni">${n.icon}</span><span>${n.label}</span>
+        </button>`).join("");
+      document.querySelectorAll("[data-tab]").forEach(b => {
+        b.onclick = () => {
+          S.tab = b.getAttribute("data-tab");
+          renderNav();
+          renderView();
+          window.scrollTo({ top: 0 });
+        };
+      });
+    };
+
+    const updateTopBar = () => {
+      $("top-pts").textContent = `${fmt(S.profile?.points || 0)} pts`;
+    };
+
+    const renderHome = () => {
+      const pts = Number(S.profile?.points || 0);
+      const rate = Math.max(1, Number(S.cfg.ptsPerBdt) || 100);
+      const bdt = pts / rate;
+      const today = dateKey();
+      const bonusOn = S.cfg.dailyBonusEnabled !== false;
+      const bonusPts = Math.max(1, Math.floor(Number(S.cfg.dailyBonusPts) || 25));
+      const claimedToday = S.profile?.lastDailyBonusDate === today;
+      const pendingRev = S.reviews.filter(r => r.status === "pending").length;
+      const approvedTotal = S.reviews.filter(r => r.status === "approved").length;
+
+      $("view").innerHTML = `
+        ${S.cfg.announcement ? `<div class="warn-box">${esc(S.cfg.announcement)}</div>` : ""}
+
+        <div class="hero">
+          <small>Available Balance</small>
+          <h2 class="tab">${fmt(pts)} pts</h2>
+          <div class="hero-sub tab">≈ ${fmtBdt(bdt)} • ${rate} pts = ৳1</div>
+        </div>
+
+        ${bonusOn ? `
+          <div class="bonus-card">
+            <div>
+              <b>${esc(S.cfg.dailyBonusNote || "Daily Bonus")} • +${fmt(bonusPts)} pts</b>
+              <small>${claimedToday ? "Already claimed today. Come back tomorrow!" : "Claim once every day at today's bonus rate."}</small>
+            </div>
+            <button type="button" class="bonus-btn" id="claim-bonus-btn" ${claimedToday || S.busy ? "disabled" : ""}>
+              ${claimedToday ? "Claimed ✓" : "Claim"}
+            </button>
+          </div>` : ""}
+
+        <div class="grid2">
+          <div class="kpi"><span>Pending Reviews</span><b class="tab" style="color:var(--warn)">${pendingRev}</b></div>
+          <div class="kpi"><span>Approved Tasks</span><b class="tab" style="color:var(--ok)">${approvedTotal}</b></div>
+        </div>
+
+        <div class="card">
+          <h3>Watch Ads &amp; Earn</h3>
+          <div class="hint" style="margin:0 0 12px">Pick your preferred ad duration, stay until time completes, then submit for admin approval.</div>
+          <button type="button" class="btn btn-p btn-full" id="go-ads">Open Ads Section →</button>
+        </div>
+
+        <div class="sec-hd"><h3>Recent Activity</h3><button type="button" id="go-wallet">Wallet →</button></div>
+        <div class="card">
+          ${S.txs.length ? S.txs.slice(0, 6).map(t => {
+            const p = Number(t.points) || 0;
+            return `
+              <div class="row">
+                <div class="row-mid">
+                  <div class="row-t">${esc(t.title || "Reward")}</div>
+                  <div class="row-s">${timeAgo(t.createdAt)}</div>
+                </div>
+                <b class="tab" style="color:${p >= 0 ? "var(--ok)" : "var(--bad)"}">${p >= 0 ? "+" : ""}${fmt(p)} pts</b>
+              </div>`;
+          }).join("") : `<div class="empty">No activity yet. Claim your daily bonus or watch an ad!</div>`}
+        </div>`;
+
+      const cb = $("claim-bonus-btn");
+      if (cb) cb.onclick = claimDailyBonus;
+      $("go-ads").onclick = () => { S.tab = "ads"; renderNav(); renderView(); };
+      $("go-wallet").onclick = () => { S.tab = "wallet"; renderNav(); renderView(); };
+    };
+
+    const renderAds = () => {
+      const today = dateKey();
+      const todayUsed = S.reviews.filter(r => r.dateKey === today && r.status !== "rejected").length;
+      const maxDaily = Math.max(1, Number(S.cfg.maxDailyAds) || 50);
+      const durs = [10, 15, 30, 60];
+      const sess = S.adSess;
+      const elapsed = sess ? Math.floor((Date.now() - sess.startTs) / 1000) : 0;
+      const rem = sess ? Math.max(0, sess.requiredSec - elapsed) : 0;
+      const pct = sess ? Math.min(100, Math.round((elapsed / sess.requiredSec) * 100)) : 0;
+
+      $("view").innerHTML = `
+        ${S.adAlert ? `<div class="${S.adAlert.kind === "ok" ? "ok-box" : "err-box"}">${esc(S.adAlert.text)}</div>` : ""}
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <h3 style="margin:0">Watch Ad Task</h3>
+            <span class="badge b-info tab">${todayUsed} / ${maxDaily} today</span>
+          </div>
+
+          ${!sess ? `
+            <div class="hint" style="margin:0">Select duration below. Stay on the ad for the full time — returning early stops the timer with no reward.</div>
+            <div class="dur-grid">
+              ${durs.map(s => `
+                <button type="button" class="dur-btn ${S.selDur === s ? "active" : ""}" data-dur="${s}">
+                  <b class="tab">${s} sec</b>
+                  <span class="tab">+${fmt(getRatePts(s))} pts</span>
+                </button>`).join("")}
+            </div>
+            <button type="button" class="btn btn-p btn-full" id="start-ad-btn" ${todayUsed >= maxDaily ? "disabled" : ""}>
+              ${todayUsed >= maxDaily ? "Daily Limit Reached" : `Start ${S.selDur}s Ad (+${fmt(getRatePts(S.selDur))} pts)`}
+            </button>
+          ` : sess.status === "watching" ? `
+            <div class="warn-box" style="margin-top:8px">
+              Do NOT come back early! Stay on the ad for the full <b>${sess.requiredSec} seconds</b>.
+            </div>
+            <div style="text-align:center;padding:12px 0">
+              <div style="font-size:12px;color:var(--muted);font-weight:700">Time Remaining</div>
+              <div id="ad-rem" class="tab" style="font-size:36px;font-weight:900;color:var(--p)">${rem}s</div>
+              <div style="height:8px;background:var(--bg);border-radius:99px;overflow:hidden;margin:10px 0 6px">
+                <div id="ad-bar" style="height:100%;width:${pct}%;background:var(--grad)"></div>
+              </div>
+              <div class="hint">Reward upon admin approval: <b>+${fmt(sess.points)} pts</b></div>
+            </div>
+            <button type="button" class="btn btn-bad btn-full" id="cancel-ad-btn">Cancel Task</button>
+          ` : `
+            <div class="ok-box" style="margin-top:8px">
+              Time verified (${sess.requiredSec}s completed)! Tap below to send this task to Admin for review.
+            </div>
+            <button type="button" class="btn btn-ok btn-full" id="sub-rev-btn" ${S.busy ? "disabled" : ""}>
+              Submit for Review (+${fmt(sess.points)} pts)
+            </button>
+          `}
+        </div>
+
+        <div class="sec-hd"><h3>My Review History (${S.reviews.length})</h3></div>
+        <div class="card">
+          ${S.reviews.length ? S.reviews.slice(0, 15).map(r => {
+            const st = r.status || "pending";
+            const cls = st === "approved" ? "b-ok" : st === "rejected" ? "b-bad" : "b-warn";
+            return `
+              <div class="row">
+                <div class="row-mid">
+                  <div class="row-t">${r.durationSec}s Ad Task • <span class="tab">+${fmt(r.points)} pts</span></div>
+                  <div class="row-s">Stayed ${r.elapsedSec || r.durationSec}s • ${timeAgo(r.createdAt)}</div>
+                  ${st === "rejected" && r.adminNote ? `<div class="row-s" style="color:var(--bad)">Note: ${esc(r.adminNote)}</div>` : ""}
+                </div>
+                <span class="badge ${cls}">${esc(st.toUpperCase())}</span>
+              </div>`;
+          }).join("") : `<div class="empty">No tasks submitted for review yet.</div>`}
+        </div>`;
+
+      document.querySelectorAll("[data-dur]").forEach(b => {
+        b.onclick = () => { S.selDur = Number(b.getAttribute("data-dur")); renderAds(); };
+      });
+      const stBtn = $("start-ad-btn");
+      if (stBtn) stBtn.onclick = startAdWatch;
+      const cnBtn = $("cancel-ad-btn");
+      if (cnBtn) cnBtn.onclick = cancelActiveAd;
+      const sbBtn = $("sub-rev-btn");
+      if (sbBtn) sbBtn.onclick = submitAdForReview;
+    };
+
+    const renderWallet = () => {
+      const pts = Number(S.profile?.points || 0);
+      const rate = Math.max(1, Number(S.cfg.ptsPerBdt) || 100);
+      const minBdt = Math.max(10, Number(S.cfg.minWithdrawBdt) || 50);
+      const wOn = S.cfg.withdrawEnabled !== false;
+
+      $("view").innerHTML = `
+        <div class="hero">
+          <small>Withdrawable Balance</small>
+          <h2 class="tab">${fmtBdt(pts / rate)}</h2>
+          <div class="hero-sub tab">${fmt(pts)} pts • Min ${fmtBdt(minBdt)} (${fmt(minBdt * rate)} pts)</div>
+        </div>
+
+        <div class="card">
+          <h3>Request Withdrawal</h3>
+          ${!wOn ? `<div class="err-box">Withdrawals are temporarily paused by Admin.</div>` : `
+            <div class="field">
+              <label>Method</label>
+              <select class="inp" id="w-method">
+                <option value="bKash">bKash</option>
+                <option value="Nagad">Nagad</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Account Number</label>
+              <input class="inp tab" id="w-num" placeholder="01XXXXXXXXX" inputmode="tel" />
+            </div>
+            <div class="field">
+              <label>Amount (৳)</label>
+              <input class="inp tab" type="number" id="w-amt" value="${minBdt}" min="${minBdt}" />
+              <div class="hint tab" id="w-cost">Cost: ${fmt(minBdt * rate)} pts</div>
+            </div>
+            <button type="button" class="btn btn-p btn-full" id="w-submit">Submit Withdraw Request</button>
+          `}
+        </div>
+
+        <div class="sec-hd"><h3>Withdraw History</h3></div>
+        <div class="card">
+          ${S.wds.length ? S.wds.map(w => {
+            const st = w.status || "pending";
+            const cls = st === "paid" || st === "approved" ? "b-ok" : st === "rejected" ? "b-bad" : "b-warn";
+            return `
+              <div class="row">
+                <div class="row-mid">
+                  <div class="row-t">${esc(w.method || "bKash")} — ${esc(w.accountNumber || "")}</div>
+                  <div class="row-s">${fmt(w.points || 0)} pts • ${timeAgo(w.createdAt)}</div>
+                </div>
+                <div style="text-align:right">
+                  <b class="tab">${fmtBdt(w.amountBdt || 0)}</b><br/>
+                  <span class="badge ${cls}">${esc(st)}</span>
+                </div>
+              </div>`;
+          }).join("") : `<div class="empty">No withdrawals yet.</div>`}
+        </div>`;
+
+      const amtEl = $("w-amt");
+      if (amtEl) amtEl.oninput = () => {
+        const a = Math.max(0, Math.floor(Number(amtEl.value) || 0));
+        $("w-cost").textContent = `Cost: ${fmt(a * rate)} pts`;
+      };
+      const subBtn = $("w-submit");
+      if (subBtn) subBtn.onclick = async () => {
+        const method = $("w-method").value;
+        const num = ($("w-num").value || "").replace(/\D/g, "");
+        const bdt = Math.floor(Number($("w-amt").value) || 0);
+        const cost = bdt * rate;
+        if (num.length < 11) { toast("Enter valid 11-digit number.", "bad"); return; }
+        if (bdt < minBdt) { toast(`Minimum withdraw is ৳${minBdt}.`, "bad"); return; }
+        if (cost > pts) { toast("Not enough points.", "bad"); return; }
+        subBtn.disabled = true;
+        try {
+          const uRef = doc(db, "users", S.user.uid);
+          const wRef = doc(collection(db, "withdrawals"));
+          const txRef = doc(collection(db, "transactions"));
+          await runTransaction(db, async tx => {
+            const uSnap = await tx.get(uRef);
+            if (!uSnap.exists()) throw new Error("Account not found.");
+            const d = uSnap.data();
+            if (isSuspended(d)) throw new Error("Account is suspended.");
+            const cur = Number(d.points) || 0;
+            if (cur < cost) throw new Error("Insufficient points.");
+            tx.update(uRef, { points: cur - cost, updatedAt: serverTimestamp() });
+            tx.set(wRef, {
+              userId: S.user.uid,
+              userName: d.name || "User",
+              method,
+              accountNumber: num,
+              amountBdt: bdt,
+              points: cost,
+              status: "pending",
+              createdAt: serverTimestamp()
+            });
+            tx.set(txRef, {
+              userId: S.user.uid,
+              type: "withdraw",
+              title: `Withdraw (${method})`,
+              points: -cost,
+              createdAt: serverTimestamp()
+            });
+          });
+          toast("Withdraw request submitted!", "ok");
+        } catch (e) {
+          toast(e?.message || "Request failed.", "bad");
+        } finally {
+          subBtn.disabled = false;
+        }
+      };
+    };
+
+    const renderProfile = () => {
+      const p = S.profile || {};
+      $("view").innerHTML = `
+        <div class="card" style="text-align:center">
+          <div class="logo" style="width:54px;height:54px;font-size:22px;margin:0 auto 10px">${esc((p.name || "U")[0].toUpperCase())}</div>
+          <h3 style="margin:0">${esc(p.name || "User")}</h3>
+          <div class="hint">${esc(p.phone || p.email || "")}</div>
+        </div>
+
+        <div class="grid2">
+          <div class="kpi"><span>Total Earned</span><b class="tab" style="color:var(--ok)">${fmt(p.totalEarned || 0)} pts</b></div>
+          <div class="kpi"><span>Approved Ads</span><b class="tab" style="color:var(--p)">${fmt(p.totalAdsWatched || 0)}</b></div>
+        </div>
+
+        <div class="card">
+          <button type="button" class="btn btn-bad btn-full" id="logout-btn">Sign Out</button>
+        </div>`;
+      $("logout-btn").onclick = async () => {
+        stopAdTimer();
+        S.adSess = null;
+        saveAdSess();
+        clearCache();
+        await signOut(auth);
+      };
+    };
+
+    const renderView = () => {
+      if (!S.user) return;
+      updateTopBar();
+      if (S.tab === "home") renderHome();
+      else if (S.tab === "ads") renderAds();
+      else if (S.tab === "wallet") renderWallet();
+      else renderProfile();
+    };
+
+    const clearUnsubs = () => {
+      S.unsubs.forEach(u => { try { u(); } catch {} });
+      S.unsubs = [];
+    };
+
+    const applySuspendedState = profile => {
+      const susp = isSuspended(profile);
+      if (susp) {
+        stopAdTimer();
+        $("app").classList.add("hidden");
+        $("auth").classList.add("hidden");
+        $("susp-view").classList.remove("hidden");
+        const rBox = $("susp-reason");
+        if (profile?.suspendedReason) {
+          rBox.textContent = "Reason: " + profile.suspendedReason;
+          rBox.classList.remove("hidden");
+        } else {
+          rBox.classList.add("hidden");
+        }
+        return true;
+      }
+      $("susp-view").classList.add("hidden");
+      return false;
+    };
+
+    const attachListeners = uid => {
+      clearUnsubs();
+      S.unsubs.push(onSnapshot(doc(db, "appSettings", "global"), snap => {
+        S.cfg = { ...DEF_CFG, ...(snap.exists() ? snap.data() : {}) };
+        saveCache();
+        if (S.tab === "home" || S.tab === "wallet" || (S.tab === "ads" && !S.adSess)) renderView();
+      }, () => {}));
+      S.unsubs.push(onSnapshot(collection(db, "tasks"), snap => {
+        S.tasks = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      }, () => {}));
+      S.unsubs.push(onSnapshot(doc(db, "users", uid), snap => {
+        if (!snap.exists()) return;
+        S.profile = { id: snap.id, ...snap.data() };
+        saveCache();
+        if (applySuspendedState(S.profile)) return;
+        $("auth").classList.add("hidden");
+        $("app").classList.remove("hidden");
+        updateTopBar();
+        if (S.tab !== "ads" || !S.adSess) renderView();
+      }, () => {}));
+      S.unsubs.push(onSnapshot(query(collection(db, "taskReviews"), where("userId", "==", uid)), snap => {
+        S.reviews = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => getMs(b.createdAt) - getMs(a.createdAt));
+        if (S.tab === "ads" || S.tab === "home") renderView();
+      }, () => {}));
+      S.unsubs.push(onSnapshot(query(collection(db, "transactions"), where("userId", "==", uid)), snap => {
+        S.txs = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => getMs(b.createdAt) - getMs(a.createdAt));
+        if (S.tab === "home") renderHome();
+      }, () => {}));
+      S.unsubs.push(onSnapshot(query(collection(db, "withdrawals"), where("userId", "==", uid)), snap => {
+        S.wds = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => getMs(b.createdAt) - getMs(a.createdAt));
+        if (S.tab === "wallet") renderWallet();
+      }, () => {}));
+    };
+
+    $("tab-login").onclick = () => {
+      S.authMode = "login";
+      $("tab-login").classList.add("active");
+      $("tab-signup").classList.remove("active");
+      $("f-name").classList.add("hidden");
+      $("a-btn").textContent = "Sign In";
+      $("a-msg").innerHTML = "";
+    };
+    $("tab-signup").onclick = () => {
+      S.authMode = "signup";
+      $("tab-signup").classList.add("active");
+      $("tab-login").classList.remove("active");
+      $("f-name").classList.remove("hidden");
+      $("a-btn").textContent = "Create Account";
+      $("a-msg").innerHTML = "";
+    };
+    $("susp-logout").onclick = async () => { clearCache(); await signOut(auth); };
+
+    $("auth-form").onsubmit = async e => {
+      e.preventDefault();
+      $("a-msg").innerHTML = "";
+      const { email, phone } = idToEmail($("a-id").value);
+      const pw = $("a-pw").value || "";
+      if (!email) { $("a-msg").innerHTML = `<div class="err-box">Enter a valid BD mobile number or email.</div>`; return; }
+      if (pw.length < 6) { $("a-msg").innerHTML = `<div class="err-box">Password must be at least 6 characters.</div>`; return; }
+      $("a-btn").disabled = true;
+      try {
+        if (S.authMode === "login") {
+          await signInWithEmailAndPassword(auth, email, pw);
+        } else {
+          const name = ($("a-name").value || "").trim() || (phone || email.split("@")[0]);
+          const cred = await createUserWithEmailAndPassword(auth, email, pw);
+          await setDoc(doc(db, "users", cred.user.uid), {
+            name,
+            email: phone ? "" : email,
+            phone,
+            role: "user",
+            status: "active",
+            suspended: false,
+            points: 0,
+            totalEarned: 0,
+            totalAdsWatched: 0,
+            lastDailyBonusDate: "",
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          });
+        }
+      } catch (err) {
+        $("a-msg").innerHTML = `<div class="err-box">${esc(err?.message || "Authentication failed.")}</div>`;
+      } finally {
+        $("a-btn").disabled = false;
+      }
+    };
+
+    try {
+      const c = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+      if (c?.profile) {
+        S.profile = c.profile;
+        S.cfg = { ...DEF_CFG, ...(c.cfg || {}) };
+      }
+    } catch {}
+    const restoredAd = loadAdSess();
+    if (restoredAd) {
+      const elapsed = Math.floor((Date.now() - restoredAd.startTs) / 1000);
+      if (elapsed < restoredAd.requiredSec) {
+        S.adSess = null;
+        saveAdSess();
+        S.adAlert = { kind: "bad", text: `Task cancelled! You returned early (${elapsed}s of ${restoredAd.requiredSec}s). No reward earned.` };
+        S.tab = "ads";
+      } else {
+        S.adSess = { ...restoredAd, elapsedSec: elapsed, status: "ready" };
+        S.adAlert = { kind: "ok", text: `Completed ${elapsed}s / ${restoredAd.requiredSec}s! Submit for review below.` };
+        S.tab = "ads";
+      }
+    }
+
+    onAuthStateChanged(auth, user => {
+      if (!user) {
+        clearUnsubs();
+        stopAdTimer();
+        S.user = null;
+        S.profile = null;
+        $("app").classList.add("hidden");
+        $("susp-view").classList.add("hidden");
+        $("auth").classList.remove("hidden");
+        return;
+      }
+      S.user = user;
+      if (S.profile && applySuspendedState(S.profile)) {
+        attachListeners(user.uid);
+        return;
+      }
+      $("auth").classList.add("hidden");
+      $("app").classList.remove("hidden");
+      renderNav();
+      renderView();
+      attachListeners(user.uid);
+    });
+  </script>
+</body>
+</html>
